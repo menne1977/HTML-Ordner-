@@ -12,7 +12,6 @@ import android.os.Environment
 import android.print.PrintAttributes
 import android.print.PrintManager
 import android.provider.MediaStore
-import android.speech.tts.TextToSpeech
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
@@ -22,7 +21,6 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import java.io.File
-import java.util.Locale
 
 /**
  * Zeigt eine gespeicherte HTML-Datei im Vollbild an.
@@ -39,53 +37,6 @@ class ViewerActivity : Activity() {
     private var pendingBytes: ByteArray? = null
     private val reqPick = 41
     private val reqSave = 42
-
-    // Sprachausgabe des Geräts, in der Seite als window.AndroidTTS sichtbar
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
-    private var ttsPending: Triple<String, String, Float>? = null
-
-    private fun speakNow(text: String, tag: String, rate: Float) {
-        val t = tts ?: return
-        try {
-            val loc = if (tag.isBlank()) Locale.GERMANY else Locale.forLanguageTag(tag)
-            if (t.isLanguageAvailable(loc) >= TextToSpeech.LANG_AVAILABLE) t.language = loc
-            t.setSpeechRate(rate.coerceIn(0.3f, 2.0f))
-            t.speak(text, TextToSpeech.QUEUE_FLUSH, null, "wz")
-        } catch (e: Exception) {
-        }
-    }
-
-    /** Wird in der Seite als window.AndroidTTS sichtbar: speak(text), speak(text, "en-US"), speak(text, "es-ES", 0.8), stop(). */
-    inner class TtsBridge {
-        @JavascriptInterface
-        fun speak(text: String) {
-            speak(text, "", 0.9f)
-        }
-
-        @JavascriptInterface
-        fun speak(text: String, lang: String) {
-            speak(text, lang, 0.9f)
-        }
-
-        @JavascriptInterface
-        fun speak(text: String, lang: String, rate: Float) {
-            runOnUiThread {
-                if (ttsReady) speakNow(text, lang, rate) else ttsPending = Triple(text, lang, rate)
-            }
-        }
-
-        @JavascriptInterface
-        fun stop() {
-            runOnUiThread {
-                ttsPending = null
-                try { tts?.stop() } catch (e: Exception) { }
-            }
-        }
-
-        @JavascriptInterface
-        fun isReady(): Boolean = ttsReady
-    }
 
     /** Wird in der Seite als window.AndroidViewer sichtbar. */
     inner class Bridge {
@@ -114,20 +65,12 @@ class ViewerActivity : Activity() {
             return
         }
 
-        tts = TextToSpeech(this) { status ->
-            ttsReady = status == TextToSpeech.SUCCESS
-            val p = ttsPending
-            ttsPending = null
-            if (ttsReady && p != null) speakNow(p.first, p.second, p.third)
-        }
-
         val view = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.allowFileAccess = true
             settings.mediaPlaybackRequiresUserGesture = false
             addJavascriptInterface(Bridge(), "AndroidViewer")
-            addJavascriptInterface(TtsBridge(), "AndroidTTS")
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(v: WebView, url: String?) {
                     v.evaluateJavascript(INJECT, null)
@@ -253,14 +196,7 @@ class ViewerActivity : Activity() {
         if (w != null && w.canGoBack()) w.goBack() else finish()
     }
 
-    override fun onPause() {
-        try { tts?.stop() } catch (e: Exception) { }
-        super.onPause()
-    }
-
     override fun onDestroy() {
-        try { tts?.stop(); tts?.shutdown() } catch (e: Exception) { }
-        tts = null
         web?.destroy()
         super.onDestroy()
     }

@@ -3,13 +3,6 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Nötig, damit die App die Sprachausgabe (Text-to-Speech) des Geräts finden kann -->
-    <queries>
-        <intent>
-            <action android:name="android.intent.action.TTS_SERVICE" />
-        </intent>
-    </queries>
-
     <application
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
