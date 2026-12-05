@@ -12,7 +12,9 @@ Eine kleine Android-App, in der du HTML-Dateien (z. B. Spiele) speicherst und mi
 
 - **HTML-Datei hinzufügen:** Button antippen und Datei(en) auswählen. Sie werden in der App gespeichert.
 - **Öffnen:** Eintrag antippen. Die Datei läuft im Vollbild, „Zurück“ bringt dich zur Liste.
-- **Löschen:** Eintrag lange drücken.
+- **Verschieben, Umbenennen, Favorit, Teilen, Export, Löschen:** Eintrag lange drücken.
+- **Sichern:** „📦 Sichern“ exportiert alles oder jeden Ordner einzeln als ZIP und importiert ZIPs wieder.
+- **Vorlesen:** In einer geöffneten App auf 🔊 tippen. Der Knopf lässt sich verschieben.
 - **Aus dem Dateimanager:** Eine `.html`-Datei kann mit „Öffnen mit → HTML Ordner“ direkt übernommen werden.
 
 ## APK selbst bauen

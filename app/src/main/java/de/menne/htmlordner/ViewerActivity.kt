@@ -19,6 +19,14 @@ import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ViewConfiguration
+import android.widget.FrameLayout
+import android.widget.TextView
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONArray
 import androidx.core.content.FileProvider
 import java.io.File
 
@@ -33,6 +41,7 @@ import java.io.File
 class ViewerActivity : Activity() {
 
     private var web: WebView? = null
+    private var tts: TtsBridge? = null
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private var pendingBytes: ByteArray? = null
     private val reqPick = 41
@@ -74,6 +83,7 @@ class ViewerActivity : Activity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(v: WebView, url: String?) {
                     v.evaluateJavascript(INJECT, null)
+                    v.evaluateJavascript(TtsBridge.SCRIPT, null)
                 }
             }
             webChromeClient = object : WebChromeClient() {
@@ -95,8 +105,134 @@ class ViewerActivity : Activity() {
             }
         }
         web = view
-        setContentView(view)
+        val speech = TtsBridge(this, view)
+        tts = speech
+        view.addJavascriptInterface(speech, "AndroidTts")
+        // speechSynthesis schon vor den Skripten der Seite bereitstellen
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(view, TtsBridge.SCRIPT, setOf("*"))
+        }
+        val frame = FrameLayout(this)
+        frame.addView(view)
+        addSpeakButton(frame)
+        setContentView(frame)
         view.loadUrl(Uri.fromFile(file).toString())
+    }
+
+    /** Kleiner, verschiebbarer Vorlese-Knopf ueber der Seite. */
+    private fun addSpeakButton(frame: FrameLayout) {
+        val d = resources.displayMetrics.density
+        val size = (44 * d).toInt()
+        val button = TextView(this).apply {
+            text = "🔊"
+            textSize = 20f
+            gravity = Gravity.CENTER
+            alpha = 0.6f
+            setBackgroundColor(0xCC1B1F2E.toInt())
+            contentDescription = "Vorlesen"
+            setOnClickListener { showSpeechMenu() }
+        }
+        val slop = ViewConfiguration.get(this).scaledTouchSlop
+        var downX = 0f
+        var downY = 0f
+        var startX = 0f
+        var startY = 0f
+        var moved = false
+        button.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX; downY = e.rawY; startX = v.x; startY = v.y; moved = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - downX
+                    val dy = e.rawY - downY
+                    if (moved || Math.abs(dx) > slop || Math.abs(dy) > slop) {
+                        moved = true
+                        v.x = (startX + dx).coerceIn(0f, (frame.width - v.width).toFloat())
+                        v.y = (startY + dy).coerceIn(0f, (frame.height - v.height).toFloat())
+                    }
+                }
+                MotionEvent.ACTION_UP -> if (!moved) v.performClick()
+            }
+            true
+        }
+        frame.addView(button, FrameLayout.LayoutParams(size, size, Gravity.TOP or Gravity.END))
+    }
+
+    private fun showSpeechMenu() {
+        val items = arrayOf("▶ Vorlesen (Markiertes oder ganze Seite)", "⏹ Stopp", "Stimme wählen",
+            "Tempo", "Weitere Stimmen / Sprachen installieren")
+        AlertDialog.Builder(this)
+            .setTitle("Vorlesen")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> readPage()
+                    1 -> tts?.stop()
+                    2 -> chooseVoice()
+                    3 -> chooseRate()
+                    else -> try {
+                        startActivity(Intent("com.android.settings.TTS_SETTINGS"))
+                    } catch (e: Exception) {
+                        toast("Bitte in den Android-Einstellungen nach „Sprachausgabe“ suchen")
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun readPage() {
+        val js = "(function(){var s=String(window.getSelection()||'').trim();" +
+            "return [s||(document.body?document.body.innerText:''),document.documentElement.lang||'']})()"
+        web?.evaluateJavascript(js) { result ->
+            try {
+                val data = JSONArray(result)
+                val text = data.getString(0).trim()
+                val speech = tts
+                if (text.isEmpty()) toast("Kein Text zum Vorlesen gefunden")
+                else if (speech == null || speech.voiceList().isEmpty()) toast("Sprachausgabe ist noch nicht bereit")
+                else speech.readAloud(text, data.getString(1))
+            } catch (e: Exception) {
+                toast("Vorlesen nicht möglich")
+            }
+        }
+    }
+
+    private fun chooseVoice() {
+        val speech = tts ?: return
+        val voices = speech.voiceList()
+        if (voices.isEmpty()) {
+            toast("Keine Stimmen gefunden")
+            return
+        }
+        val labels = listOf("Automatisch (Sprache der Seite)") + voices.map {
+            "${it.locale.displayName} – ${it.name}" + if (it.isNetworkConnectionRequired) " (online)" else ""
+        }
+        val checked = voices.indexOfFirst { it.name == speech.savedVoice } + 1
+        AlertDialog.Builder(this)
+            .setTitle("Stimme")
+            .setSingleChoiceItems(labels.toTypedArray(), checked) { dialog, which ->
+                speech.savedVoice = if (which == 0) "" else voices[which - 1].name
+                dialog.dismiss()
+            }
+            .show()
+    }
+
+    private fun chooseRate() {
+        val speech = tts ?: return
+        val rates = floatArrayOf(0.6f, 0.8f, 1f, 1.2f, 1.5f)
+        val labels = arrayOf("Sehr langsam", "Langsam", "Normal", "Schnell", "Sehr schnell")
+        AlertDialog.Builder(this)
+            .setTitle("Tempo")
+            .setSingleChoiceItems(labels, rates.indexOfFirst { it == speech.savedRate }) { dialog, which ->
+                speech.savedRate = rates[which]
+                dialog.dismiss()
+            }
+            .show()
+    }
+
+    override fun onStop() {
+        tts?.stop()
+        super.onStop()
     }
 
     private fun doPrint(landscape: Boolean) {
@@ -197,6 +333,7 @@ class ViewerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        tts?.shutdown()
         web?.destroy()
         super.onDestroy()
     }
