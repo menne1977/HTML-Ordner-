@@ -1,10 +1,12 @@
 package de.menne.htmlordner
 
 import android.app.Activity
+import android.Manifest
 import android.app.AlertDialog
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -12,6 +14,8 @@ import android.os.Environment
 import android.print.PrintAttributes
 import android.print.PrintManager
 import android.provider.MediaStore
+import android.webkit.GeolocationPermissions
+import android.webkit.PermissionRequest
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
@@ -36,7 +40,8 @@ import java.io.File
  *
  * Zusätzlich: window.print() öffnet den Android-Druckdialog (Drucker oder „Als PDF speichern“),
  * Downloads aus der Seite (Blob/Data-Links mit download-Attribut) können gespeichert oder geteilt werden,
- * und Datei-Auswahlfelder (<input type="file">) funktionieren.
+ * Datei-Auswahlfelder (<input type="file">) funktionieren, auch mit Kamera-Aufnahme.
+ * Kamera, Mikrofon, Standort und MIDI bekommen nur lokal gespeicherte Seiten (file://).
  */
 class ViewerActivity : Activity() {
 
@@ -46,6 +51,9 @@ class ViewerActivity : Activity() {
     private var pendingBytes: ByteArray? = null
     private val reqPick = 41
     private val reqSave = 42
+    private val reqPermission = 43
+    private var cameraFile: File? = null
+    private val permissionQueue = ArrayDeque<Pair<Array<String>, () -> Unit>>()
 
     /** Wird in der Seite als window.AndroidViewer sichtbar. */
     inner class Bridge {
@@ -78,6 +86,7 @@ class ViewerActivity : Activity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.allowFileAccess = true
+            settings.setGeolocationEnabled(true)
             settings.mediaPlaybackRequiresUserGesture = false
             addJavascriptInterface(Bridge(), "AndroidViewer")
             webViewClient = object : WebViewClient() {
@@ -94,12 +103,30 @@ class ViewerActivity : Activity() {
                 ): Boolean {
                     fileCallback?.onReceiveValue(null)
                     fileCallback = callback
-                    return try {
-                        startActivityForResult(params.createIntent(), reqPick)
-                        true
-                    } catch (e: Exception) {
-                        fileCallback = null
-                        false
+                    openFileChooser(params)
+                    return true
+                }
+
+                override fun onPermissionRequest(request: PermissionRequest) {
+                    runOnUiThread { handleWebPermission(request) }
+                }
+
+                override fun onGeolocationPermissionsShowPrompt(
+                    origin: String,
+                    callback: GeolocationPermissions.Callback
+                ) {
+                    if (!origin.startsWith("file:")) {
+                        callback.invoke(origin, false, false)
+                        return
+                    }
+                    val perms = arrayOf(
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    )
+                    withPermissions(perms) {
+                        val ok = perms.any { granted(it) } // „Ungefährer Standort“ reicht auch
+                        callback.invoke(origin, ok, false)
+                        if (!ok) permissionHint("Standort")
                     }
                 }
             }
@@ -117,6 +144,108 @@ class ViewerActivity : Activity() {
         addSpeakButton(frame)
         setContentView(frame)
         view.loadUrl(Uri.fromFile(file).toString())
+    }
+
+    private fun granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+
+    /** Fragt fehlende Berechtigungen an (nacheinander) und führt danach [then] aus. */
+    private fun withPermissions(perms: Array<String>, then: () -> Unit) {
+        permissionQueue.addLast(perms to then)
+        if (permissionQueue.size == 1) nextPermission()
+    }
+
+    private fun nextPermission() {
+        val (perms, then) = permissionQueue.firstOrNull() ?: return
+        val missing = perms.filterNot { granted(it) }
+        if (missing.isEmpty()) {
+            then()
+            permissionQueue.removeFirst()
+            nextPermission()
+        } else {
+            requestPermissions(missing.toTypedArray(), reqPermission)
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != reqPermission) return
+        permissionQueue.removeFirstOrNull()?.second?.invoke()
+        nextPermission()
+    }
+
+    private fun permissionHint(what: String) =
+        toast("$what nicht erlaubt. Ändern: Einstellungen → Apps → HTML Ordner → Berechtigungen")
+
+    private fun handleWebPermission(request: PermissionRequest) {
+        if (request.origin.scheme != "file") {
+            request.deny()
+            return
+        }
+        val needed = mapOf(
+            PermissionRequest.RESOURCE_VIDEO_CAPTURE to Manifest.permission.CAMERA,
+            PermissionRequest.RESOURCE_AUDIO_CAPTURE to Manifest.permission.RECORD_AUDIO
+        )
+        val perms = request.resources.mapNotNull { needed[it] }.toTypedArray()
+        withPermissions(perms) {
+            val allowed = request.resources.filter { res ->
+                val p = needed[res]
+                if (p != null) granted(p) else res == PermissionRequest.RESOURCE_MIDI_SYSEX
+            }
+            if (allowed.isEmpty()) request.deny() else request.grant(allowed.toTypedArray())
+            if (perms.any { !granted(it) }) permissionHint("Kamera bzw. Mikrofon")
+        }
+    }
+
+    /** Dateiauswahl; bei Bild/Video mit Kamera (capture direkt, sonst zusätzlich zur Auswahl). */
+    private fun openFileChooser(params: WebChromeClient.FileChooserParams) {
+        val types = params.acceptTypes.joinToString(",").lowercase()
+        val image = types.contains("image")
+        val video = types.contains("video")
+        if (!image && !video) {
+            startPicker(params.createIntent())
+            return
+        }
+        withPermissions(arrayOf(Manifest.permission.CAMERA)) {
+            val camera = if (granted(Manifest.permission.CAMERA)) cameraIntent(image) else null
+            val pick = params.createIntent()
+            if (params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
+                pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+            when {
+                camera == null -> startPicker(pick)
+                params.isCaptureEnabled -> startPicker(camera, pick)
+                else -> startPicker(Intent.createChooser(pick, "Datei wählen")
+                    .putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(camera)))
+            }
+        }
+    }
+
+    private fun cameraIntent(photo: Boolean): Intent? = try {
+        val dir = File(cacheDir, "share").apply { mkdirs() }
+        val f = File(dir, "aufnahme_${System.currentTimeMillis()}" + if (photo) ".jpg" else ".mp4")
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", f)
+        cameraFile = f
+        Intent(if (photo) MediaStore.ACTION_IMAGE_CAPTURE else MediaStore.ACTION_VIDEO_CAPTURE).apply {
+            putExtra(MediaStore.EXTRA_OUTPUT, uri)
+            clipData = android.content.ClipData.newRawUri("", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun startPicker(intent: Intent, fallback: Intent? = null) {
+        try {
+            startActivityForResult(intent, reqPick)
+        } catch (e: Exception) {
+            if (fallback != null) {
+                startPicker(fallback)
+            } else {
+                fileCallback?.onReceiveValue(null)
+                fileCallback = null
+                toast("Keine passende App gefunden")
+            }
+        }
     }
 
     /** Kleiner, verschiebbarer Vorlese-Knopf ueber der Seite. */
@@ -307,7 +436,18 @@ class ViewerActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == reqPick) {
-            fileCallback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
+            var result = WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            data?.clipData?.let { clip ->
+                if (resultCode == RESULT_OK && clip.itemCount > 1) {
+                    result = Array(clip.itemCount) { clip.getItemAt(it).uri }
+                }
+            }
+            val shot = cameraFile
+            if (result == null && resultCode == RESULT_OK && shot != null && shot.length() > 0) {
+                result = arrayOf(FileProvider.getUriForFile(this, "$packageName.fileprovider", shot))
+            }
+            cameraFile = null
+            fileCallback?.onReceiveValue(result)
             fileCallback = null
         } else if (requestCode == reqSave) {
             val bytes = pendingBytes
